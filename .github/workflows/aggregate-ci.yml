@@ -1,0 +1,12 @@
+name: aggregate-ci
+on:
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo ok

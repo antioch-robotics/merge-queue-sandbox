@@ -1,0 +1,65 @@
+name: terraform-plan
+# Mirrors antioch-monorepo-poc's terraform-plan.yml queue handling with a fake
+# plan. workflow_run always runs main's copy of this file.
+on:
+  workflow_run:
+    workflows: [aggregate-ci]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  plan:
+    if: >-
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'merge_group')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      QUEUE_COMMIT: ${{ github.event.workflow_run.event == 'merge_group' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Plan
+        run: |
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          post() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$2" -f context="terraform-plan / $1" -f description="$3" -f target_url="$RUN_URL" >/dev/null; echo "$1: $2 ($3)"; }
+          if [ "$QUEUE_COMMIT" != true ]; then
+            for root in environment delivery workflow-cell; do post "$root" success "Pull request head (fake plan)"; done
+            exit 0
+          fi
+          [[ "$HEAD_BRANCH" == gh-readonly-queue/main/* ]]
+          git fetch --quiet origin "$HEAD_SHA"
+          base=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$base" "$HEAD_SHA"
+          echo "queue commit $HEAD_SHA against main $base"
+          if git cat-file -e "$HEAD_SHA:break-status" 2>/dev/null; then
+            echo "break-status present: the plan crashes" >&2
+            exit 1
+          fi
+          for root in environment delivery workflow-cell; do
+            if git diff --quiet "$base" "$HEAD_SHA" -- "infra/$root"; then
+              post "$root" success "Not changed by this queue commit"
+            elif git cat-file -e "$HEAD_SHA:infra/$root/conflict-a" 2>/dev/null && git cat-file -e "$HEAD_SHA:infra/$root/conflict-b" 2>/dev/null; then
+              post "$root" failure "Fake plan failed: conflict-a and conflict-b together"
+            else
+              post "$root" success "Fake plan of the queue commit succeeded"
+            fi
+          done
+      - name: Report a check that could not run
+        if: failure()
+        run: |
+          state=$([ "$QUEUE_COMMIT" = true ] && echo error || echo success)
+          for root in environment delivery workflow-cell; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state="$state" -f context="terraform-plan / $root" \
+              -f description="Not checked: the plan could not run" -f target_url="$RUN_URL" >/dev/null
+          done
